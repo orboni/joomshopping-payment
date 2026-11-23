@@ -58,7 +58,7 @@ $hours = isset($params['unpaid_hours']) && $params['unpaid_hours'] !== '' ? (int
     <tr>
         <td class="key"><label for="orboni_webhook_url"><?php echo $e(Text::_('PM_ORBONI_WEBHOOK_URL')); ?></label></td>
         <td>
-            <input type="text" class="inputbox form-control" id="orboni_webhook_url" value="<?php echo $e($webhookUrl); ?>" readonly onfocus="this.select()" style="max-width:640px" />
+            <input type="text" class="inputbox form-control" id="orboni_webhook_url" value="<?php echo $e($webhookUrl); ?>" readonly onfocus="this.select()" style="width:100%;max-width:720px" />
             <div class="small text-muted"><?php echo $e(Text::_('PM_ORBONI_WEBHOOK_URL_DESC')); ?></div>
         </td>
     </tr>
@@ -66,7 +66,7 @@ $hours = isset($params['unpaid_hours']) && $params['unpaid_hours'] !== '' ? (int
         <td class="key"><label for="orboni_cron_url"><?php echo $e(Text::_('PM_ORBONI_CRON_URL')); ?></label></td>
         <td>
             <?php if ($cronUrl !== '') { ?>
-                <input type="text" class="inputbox form-control" id="orboni_cron_url" value="<?php echo $e($cronUrl); ?>" readonly onfocus="this.select()" style="max-width:640px" />
+                <input type="text" class="inputbox form-control" id="orboni_cron_url" value="<?php echo $e($cronUrl); ?>" readonly onfocus="this.select()" style="width:100%;max-width:720px" />
                 <div class="small text-muted"><?php echo $e(Text::_('PM_ORBONI_CRON_URL_DESC')); ?></div>
             <?php } else { ?>
                 <div class="small text-muted" id="orboni_cron_url"><?php echo $e(Text::_('PM_ORBONI_CRON_URL_LATER')); ?></div>

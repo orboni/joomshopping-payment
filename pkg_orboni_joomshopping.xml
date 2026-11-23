@@ -10,7 +10,7 @@
     <creationDate>2026-11</creationDate>
     <copyright>(C) 2026 Orboni</copyright>
     <license>GNU General Public License version 2 or later; see LICENSE</license>
-    <version>1.0.0</version>
+    <version>1.0.1</version>
     <description>PKG_ORBONI_JOOMSHOPPING_XML_DESCRIPTION</description>
     <scriptfile>script.php</scriptfile>
     <blockChildUninstall>true</blockChildUninstall>

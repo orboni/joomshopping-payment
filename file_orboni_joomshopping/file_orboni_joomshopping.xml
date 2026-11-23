@@ -7,7 +7,7 @@
     <creationDate>2026-11</creationDate>
     <copyright>(C) 2026 Orboni</copyright>
     <license>GNU General Public License version 2 or later; see LICENSE</license>
-    <version>1.0.0</version>
+    <version>1.0.1</version>
     <description>The pm_orboni payment method of JoomShopping, installed with the Orboni for JoomShopping package.</description>
     <fileset>
         <files folder="pm_orboni" target="components/com_jshopping/payments/pm_orboni">
