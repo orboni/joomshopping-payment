@@ -1,0 +1,1 @@
+-- 1.0.0: the table as install.mysql.utf8.sql makes it.

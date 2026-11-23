@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<extension type="package" method="upgrade">
+    <name>Orboni for JoomShopping</name>
+    <packagename>orboni_joomshopping</packagename>
+    <author>Orboni</author>
+    <authorEmail>support@orboni.com</authorEmail>
+    <authorUrl>https://orboni.com</authorUrl>
+    <packager>Orboni</packager>
+    <packagerurl>https://orboni.com</packagerurl>
+    <creationDate>2026-11</creationDate>
+    <copyright>(C) 2026 Orboni</copyright>
+    <license>GNU General Public License version 2 or later; see LICENSE</license>
+    <version>1.0.0</version>
+    <description>PKG_ORBONI_JOOMSHOPPING_XML_DESCRIPTION</description>
+    <scriptfile>script.php</scriptfile>
+    <blockChildUninstall>true</blockChildUninstall>
+    <files>
+        <file type="file" id="file_orboni_joomshopping">file_orboni_joomshopping</file>
+        <file type="plugin" id="orboni" group="jshopping">plg_jshopping_orboni</file>
+    </files>
+    <languages folder="language">
+        <language tag="en-GB">en-GB/pkg_orboni_joomshopping.sys.ini</language>
+    </languages>
+    <updateservers>
+        <server type="extension" priority="1" name="Orboni for JoomShopping">https://raw.githubusercontent.com/orboni/joomshopping-payment/main/update.xml</server>
+    </updateservers>
+</extension>

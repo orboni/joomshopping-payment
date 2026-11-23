@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<extension type="file" method="upgrade">
+    <name>Orboni for JoomShopping - payment method</name>
+    <author>Orboni</author>
+    <authorEmail>support@orboni.com</authorEmail>
+    <authorUrl>https://orboni.com</authorUrl>
+    <creationDate>2026-11</creationDate>
+    <copyright>(C) 2026 Orboni</copyright>
+    <license>GNU General Public License version 2 or later; see LICENSE</license>
+    <version>1.0.0</version>
+    <description>The pm_orboni payment method of JoomShopping, installed with the Orboni for JoomShopping package.</description>
+    <fileset>
+        <files folder="pm_orboni" target="components/com_jshopping/payments/pm_orboni">
+            <filename>pm_orboni.php</filename>
+            <filename>adminparamsform.php</filename>
+            <folder>lib</folder>
+            <folder>language</folder>
+        </files>
+    </fileset>
+</extension>
