@@ -20,9 +20,10 @@ use Joomla\Component\Jshopping\Site\Lib\JSFactory;
 
 /**
  * JoomShopping as the package uses it: the method's settings, its addresses,
- * and an order's status changed the way JoomShopping's own step 7 changes it
- * for any payment (the order made visible, the coupon used, the order email,
- * the status email, the stock), with what happened in the order's history.
+ * and the parts of an order's change the way JoomShopping's own step 7 makes
+ * it for any payment (the status and the order placed, the coupon used, the
+ * stock, the order and status emails), which {@see Sync} puts together in
+ * one transaction, with what happened in the order's history.
  */
 class Store
 {
@@ -129,12 +130,18 @@ class Store
         return \in_array((int) $order['order_status'], $closed, true);
     }
 
+    /** The status JoomShopping gives a new order. */
+    public static function defaultStatus(): int
+    {
+        return (int) JSFactory::getConfig()->default_status_order;
+    }
+
     /** Still waiting for its payment: the status a new order gets, or the waiting one. */
     public static function isWaiting(array $order): bool
     {
         $status = (int) $order['order_status'];
 
-        return $status === (int) JSFactory::getConfig()->default_status_order || $status === self::statusWaiting();
+        return $status === self::defaultStatus() || $status === self::statusWaiting();
     }
 
     /** Placed with this method (an admin may have moved it to another since). */
@@ -177,45 +184,87 @@ class Store
     }
 
     /**
-     * A new status, as JoomShopping's step 7 sets one after a payment: an
-     * order not made visible yet becomes one (its coupon used, its order
-     * email sent, the stock taken by the status), an order already placed
-     * gets the status email the store's settings ask for.
+     * The order's status set as JoomShopping's step 7 sets it after a
+     * payment (`OrderTable::orderCreateAndSetStatus()`), with the order
+     * placed unless `$place` is false, and the `onOrderCreateAndSetStatus`
+     * event. The order's row is locked for it, where JoomShopping takes
+     * `LOCK TABLES`: that would commit the transaction {@see Sync} keeps the
+     * step in. Thrown when the database refuses it.
+     *
+     * @return array{0: int, 1: bool} the order's status before, and whether it was placed
      */
-    public static function setStatus(int $orderId, int $status, string $comment): void
+    public static function moveTo(int $orderId, int $status, bool $place): array
     {
-        $config = JSFactory::getConfig();
+        $db = Factory::getDbo();
+        $previous = $db->setQuery('SELECT '.$db->quoteName('order_status').', '.$db->quoteName('order_created')
+            .' FROM '.$db->quoteName('#__jshopping_orders').' WHERE '.$db->quoteName('order_id').' = '.$orderId.' FOR UPDATE')->loadObject();
+        if (! \is_object($previous)) {
+            throw new \RuntimeException('the order is gone from JoomShopping');
+        }
+        $query = $db->getQuery(true)
+            ->update($db->quoteName('#__jshopping_orders'))
+            ->set($db->quoteName('order_status').' = '.$status)
+            ->where($db->quoteName('order_id').' = '.$orderId);
+        if ($place) {
+            $query->set($db->quoteName('order_created').' = 1');
+        }
+        $db->setQuery($query)->execute();
+
+        $id = $orderId;
+        $new = $status;
+        $data = $previous;
+        Factory::getApplication()->triggerEvent('onOrderCreateAndSetStatus', [&$id, &$new, &$data]);
+
+        return [(int) $previous->order_status, (bool) (int) $previous->order_created];
+    }
+
+    /** Placed for the first time: its coupon used up, as step 7 does. */
+    public static function useCoupon(int $orderId): void
+    {
         $order = JSFactory::getTable('order');
         if (! $order->load($orderId)) {
-            self::log(\sprintf('Order %d: not found to update.', $orderId), true);
-
             return;
         }
+        JSFactory::getModel('checkoutOrder', 'Site')->couponFinished($order);
+        $order->store();
+    }
 
-        // The emails in the language the buyer ordered in, as step 7 sends them.
-        JSFactory::loadLanguageFile($order->getLang(), true);
-        JSFactory::getLang($order->getLang());
-        self::language($order->getLang());
+    /**
+     * JoomShopping's own change of status: the stock, its line in the
+     * order's history, its mails and its events, in the language the buyer
+     * ordered in.
+     */
+    public static function changeStatus(int $orderId, int $status, int $send, int $previous, int $notify): void
+    {
+        self::orderLanguage($orderId);
+        JSFactory::getModel('checkoutBuy', 'Site')->changeStatusOrder($orderId, $status, $send, $previous, $notify);
+    }
 
-        $create = ! \in_array($status, (array) $config->payment_status_no_create_order);
-        $previous = $order->orderCreateAndSetStatus($status, $create);
-        $checkout = JSFactory::getModel('checkoutBuy', 'Site');
-
-        if (! $previous->order_created && $create) {
-            $order = JSFactory::getTable('order');
-            $order->load($orderId);
-            JSFactory::getModel('checkoutOrder', 'Site')->couponFinished($order);
-            $order->store();
-            if ($config->send_order_email) {
-                $checkout->sendOrderEmail($orderId);
-            }
-            $checkout->changeStatusOrder($orderId, $status, 0, $previous->order_status, 1);
-        } elseif ((int) $previous->order_status !== $status) {
-            $email = $previous->order_created && ! \in_array($status, (array) $config->payment_status_no_send_mail_status);
-            $checkout->changeStatusOrder($orderId, $status, $email ? 1 : 0, $previous->order_status, $email ? 1 : 0);
+    /** JoomShopping's order mail, for an order placed for the first time, if the store sends it. */
+    public static function orderMail(int $orderId): void
+    {
+        if (JSFactory::getConfig()->send_order_email) {
+            self::orderLanguage($orderId);
+            JSFactory::getModel('checkoutBuy', 'Site')->sendOrderEmail($orderId);
         }
+    }
 
-        self::note($orderId, $comment);
+    /** The event JoomShopping's own cancel of a payment ends with. */
+    public static function cancelled(int $orderId, int $status, int $send): void
+    {
+        $id = $orderId;
+        Factory::getApplication()->triggerEvent('onAfterCancelPayOrderJshopCheckout', [&$id, $status, $send]);
+    }
+
+    /** The mails in the language the buyer ordered in, as step 7 sends them. */
+    private static function orderLanguage(int $orderId): void
+    {
+        $order = JSFactory::getTable('order');
+        if ($order->load($orderId)) {
+            JSFactory::loadLanguageFile($order->getLang(), true);
+            JSFactory::getLang($order->getLang());
+            self::language($order->getLang());
+        }
     }
 
     /**
@@ -234,9 +283,10 @@ class Store
     }
 
     /**
-     * Cancelled by JoomShopping's own "payment cancelled" step: the
-     * method's cancel (else failed) status, the stock back, the buyer told
-     * only when the order had been placed.
+     * Cancelled by JoomShopping's own "payment cancelled" step, for an order
+     * no payment page was made for: the method's cancel (else failed)
+     * status, the stock back, the buyer told only when the order had been
+     * placed.
      */
     public static function cancel(int $orderId, string $comment): void
     {
@@ -250,7 +300,26 @@ class Store
         self::note($orderId, $comment);
     }
 
-    /** A line in the order's history under its current status, for the store only. */
+    /**
+     * A line in the order's history under the status given, for the store
+     * only; thrown when JoomShopping's table does not save it (it says so
+     * only by its answer).
+     */
+    public static function line(int $orderId, int $status, string $comment): void
+    {
+        $history = JSFactory::getTable('orderHistory');
+        $history->order_id = $orderId;
+        $history->order_status_id = $status;
+        $history->status_date_added = Helper::getJsDate();
+        $history->customer_notify = 0;
+        $history->comments = $comment;
+        $history->include_comment = 0;
+        if (! $history->store()) {
+            throw new \RuntimeException('JoomShopping did not save the order\'s history line');
+        }
+    }
+
+    /** A line in the order's history under its current status, for the store only; a failure is logged. */
     public static function note(int $orderId, string $comment): void
     {
         if ($comment === '') {
@@ -266,7 +335,9 @@ class Store
             $history->customer_notify = 0;
             $history->comments = $comment;
             $history->include_comment = 0;
-            $history->store();
+            if (! $history->store()) {
+                self::log(\sprintf('Order %d: the history line was not written.', $orderId), true);
+            }
         } catch (\Throwable $e) {
             self::log(\sprintf('Order %d: the history line was not written: %s', $orderId, $e->getMessage()), true);
         }

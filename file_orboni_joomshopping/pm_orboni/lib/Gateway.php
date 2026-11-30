@@ -18,6 +18,7 @@ use Joomla\Component\Jshopping\Site\Lib\JSFactory;
  * What happens at each of the package's moments: the payment page made at
  * JoomShopping's step 6, and its own addresses under step 7 — the buyer
  * back from the page, the page's cancel link, Orboni's webhook and the cron.
+ * What changes an order is {@see Sync}'s.
  */
 class Gateway
 {
@@ -33,6 +34,9 @@ class Gateway
      * Step 6: the payment page for the order JoomShopping has just made.
      * The order exists already (not yet placed, in JoomShopping's words),
      * so money arriving later always finds it, at the total the buyer saw.
+     * An order that has pages is read first: one paid or with money on its
+     * way goes to JoomShopping's last page, and one whose pages could not be
+     * read gets no new page.
      *
      * @param  object  $order  JoomShopping's order table
      * @return array{url?: string, error?: string}
@@ -46,6 +50,24 @@ class Gateway
         $state = State::get($orderId);
         if ($secret === '' || $state === null) {
             return ['error' => $unavailable];
+        }
+
+        $sync = new Sync;
+        if ($state['sessions'] !== []) {
+            if (Sync::unread($sync->check($orderId))) {
+                return ['error' => Store::text('PM_ORBONI_ERROR_CHECK')];
+            }
+            $state = State::get($orderId) ?? $state;
+            if ($state['paid_session'] !== '') {
+                self::finish($orderId, '');
+            }
+            $money = self::money($sync);
+            if ($money !== null) {
+                self::finish($orderId, $money);
+            }
+        }
+        if (Store::isClosed($state['order'])) {
+            return ['error' => Store::text('PM_ORBONI_RETURN_CANCELLED')];
         }
         $row = $state['order'];
 
@@ -64,20 +86,26 @@ class Gateway
 
         // Step 6 opened again for the same order: the page still open is reused.
         if ($state['session_id'] !== '' && (int) $state['amount'] === $amount && $state['currency'] === $currency) {
-            try {
-                $session = $api->getSession((string) $state['session_id']);
-                if (($session['status'] ?? '') === 'open' && \is_string($session['url'] ?? null)
-                    && (int) ($session['expires_at'] ?? 0) > time() + self::REUSE_MIN_SECONDS) {
-                    return ['url' => (string) $session['url']];
+            $session = $sync->read[$state['session_id']] ?? null;
+            if ($session === null) {
+                try {
+                    $session = $api->getSession((string) $state['session_id']);
+                } catch (ApiException $e) {
+                    Store::log(\sprintf('Order %d: could not read session %s: %s', $orderId, $state['session_id'], $e->getMessage()), true);
                 }
-            } catch (ApiException $e) {
-                Store::log(\sprintf('Order %d: could not read session %s: %s', $orderId, $state['session_id'], $e->getMessage()), true);
+            }
+            if (\is_array($session) && ($session['status'] ?? '') === 'open' && \is_string($session['url'] ?? null)
+                && (int) ($session['expires_at'] ?? 0) > time() + self::REUSE_MIN_SECONDS) {
+                return ['url' => (string) $session['url']];
             }
         }
 
         // Saved first: the return and cancel addresses carry it, and a retry must send the same body.
-        $token = $state['token'] !== '' ? (string) $state['token'] : bin2hex(random_bytes(16));
-        State::save($orderId, ['token' => $token]);
+        $token = (string) $state['token'];
+        if ($token === '') {
+            $token = bin2hex(random_bytes(16));
+            $sync->put($orderId, ['token' => $token]);
+        }
 
         // The key is kept while a try fails, so a session Orboni made for a try
         // whose answer was lost is the one the next try gets.
@@ -97,11 +125,15 @@ class Gateway
             }
         } catch (ApiException $e) {
             Store::log(\sprintf('Order %d: Orboni refused a session (%s): %s', $orderId, $e->type, $e->getMessage()), true);
-            State::save($orderId, ['attempt' => $attempt]);
+            $sync->put($orderId, ['attempt' => $attempt]);
 
-            // Below the least Orboni takes: under a network's minimum, or worth under $1 in another currency.
-            if ($e->type === 'amount_too_small' || ($e->type === 'invalid_request_error' && $e->param === 'amount')) {
+            // Under a network's minimum: the least Orboni takes.
+            if ($e->type === 'amount_too_small') {
                 return ['error' => Store::text('PM_ORBONI_ERROR_MINIMUM')];
+            }
+            // Worth under $1 in another currency, or over the most one payment can be.
+            if ($e->type === 'invalid_request_error' && $e->param === 'amount') {
+                return ['error' => Store::text('PM_ORBONI_ERROR_AMOUNT')];
             }
 
             return ['error' => $unavailable];
@@ -114,19 +146,17 @@ class Gateway
         }
 
         $expires = (int) ($session['expires_at'] ?? 0) > 0 ? (int) $session['expires_at'] : time() + 3600;
-        $sessions = $state['sessions'];
-        $sessions[] = $session['id'];
-        State::save($orderId, [
+        $sync->put($orderId, [
             'session_id' => $session['id'],
             'url' => $session['url'],
-            'sessions' => $sessions,
             'amount' => $amount,
             'currency' => $currency,
             'attempt' => $attempt,
+            'left_status' => (int) $row['order_status'],
             'expires_at' => $expires,
             'checked_at' => time() - Sync::RECHECK_SECONDS + 600,
             'cancel_at' => 0,
-        ]);
+        ], $session['id']);
         Store::transaction($orderId, $session['id']);
         Store::note($orderId, Store::text('PM_ORBONI_NOTE_SENT', $session['id']));
         Store::log(\sprintf('Order %d: session %s for %s.', $orderId, $session['id'], Currencies::format($amount, $currency)));
@@ -151,11 +181,11 @@ class Gateway
     }
 
     /**
-     * The buyer is back from the payment page: the payment is read once, so
-     * the order is right even before the webhook comes (or without one).
-     * Paid or money seen: JoomShopping's last page, which ends the checkout.
-     * Not yet: back to the page while it is open. Ran out unpaid: the order
-     * is cancelled and the buyer is back at checkout with the cart.
+     * The buyer is back from the payment page: every page of the order is
+     * read, so the order is right even before the webhook comes (or without
+     * one). Paid, money seen, or not read: JoomShopping's last page, which
+     * ends the checkout and says where the payment stands. Not yet: back to
+     * the page while it is open. Ran out unpaid: as the cancel link.
      */
     public static function buyerReturn(): void
     {
@@ -165,34 +195,33 @@ class Gateway
             self::leave(Store::cartUrl(), Store::text('PM_ORBONI_RETURN_UNKNOWN'), 'warning');
         }
 
-        $session = $state['paid_session'] === '' ? self::readCurrent($orderId, $state) : null;
-        if ($session !== null) {
-            Sync::applyLocked($orderId, $session);
-            $state = State::get($orderId) ?? $state;
+        $sync = new Sync;
+        $checked = $sync->check($orderId);
+        $state = State::get($orderId) ?? $state;
+        if ($state['paid_session'] !== '') {
+            self::finish($orderId, '');
+        }
+        if (Sync::unread($checked)) {
+            self::finish($orderId, Store::text('PM_ORBONI_RETURN_UNREAD'));
+        }
+        $money = self::money($sync);
+        if ($money !== null) {
+            self::finish($orderId, $money);
+        }
+        $current = $sync->read[$state['session_id']] ?? null;
+        if (\is_array($current) && ($current['status'] ?? '') === 'open' && \is_string($current['url'] ?? null)) {
+            self::leave((string) $current['url']);
         }
 
-        $payment = (string) ($session['payment_status'] ?? '');
-        if ($state['paid_session'] !== '' || \in_array($payment, ['processing', 'held', 'partially_paid'], true)) {
-            $message = match (true) {
-                $state['paid_session'] !== '' => '',
-                $payment === 'held' => Store::text('PM_ORBONI_RETURN_HELD'),
-                $payment === 'partially_paid' => Store::text('PM_ORBONI_RETURN_PARTLY'),
-                default => Store::text('PM_ORBONI_RETURN_PROCESSING'),
-            };
-            self::finish($orderId, $message);
-        }
-        if (($session['status'] ?? '') === 'open' && \is_string($session['url'] ?? null)) {
-            self::leave((string) $session['url']);
-        }
-
-        self::cancelLink();
+        self::giveUp($orderId, $sync);
     }
 
     /**
      * The buyer left the payment page ("Cancel and go back", or "Back to the
-     * store" once it ran out): the page is closed, so money that still comes
-     * is held for the merchant instead of paying a cancelled order; the order
-     * is cancelled and the buyer is back at checkout with the cart.
+     * store" once it ran out): the order's pages are closed, so money that
+     * still comes is held for the merchant instead of paying a cancelled
+     * order, and read; the order is cancelled when none has money on it, and
+     * the buyer is back at checkout with the cart.
      */
     public static function cancelLink(): void
     {
@@ -202,23 +231,14 @@ class Gateway
             self::leave(Store::cartUrl(), Store::text('PM_ORBONI_RETURN_UNKNOWN'), 'warning');
         }
 
-        $outcome = self::closeAndCancel($orderId, $state, Store::text('PM_ORBONI_NOTE_CANCELLED_BY_BUYER'));
-        if ($outcome === 'paid') {
-            self::finish($orderId, '');
-        }
-        if ($outcome === 'money') {
-            self::finish($orderId, Store::text('PM_ORBONI_RETURN_PROCESSING'));
-        }
-
-        JSFactory::getModel('checkout', 'Site')->setSendEndForm(0);
-        self::leave(Store::checkoutUrl('5'), Store::text('PM_ORBONI_RETURN_CANCELLED'), 'warning');
+        self::giveUp($orderId, new Sync);
     }
 
     /**
      * JoomShopping is about to cancel the order itself: the buyer came back
-     * to step 6 with the browser's Back button. The page is closed first; if
-     * money is already on it, the cancel is stopped and the buyer sees where
-     * the payment stands instead.
+     * to step 6 with the browser's Back button. The package cancels it as
+     * the cancel link does and leaves; an order paid, with money on its
+     * way, or whose pages could not be read is not cancelled.
      */
     public static function beforeCancel(int $orderId): void
     {
@@ -227,48 +247,34 @@ class Gateway
         }
         Store::language();
         $state = State::get($orderId);
-        if ($state === null || $state['session_id'] === '') {
+        if ($state === null || $state['sessions'] === []) {
             return;
         }
-        if ($state['paid_session'] !== '') {
-            // Paid already: nothing to cancel.
-            self::finish($orderId, '');
-        }
 
-        $session = self::close($orderId, $state);
-        if ($session === null) {
-            return;
-        }
-        $money = ($session['status'] ?? '') === 'complete' || ($session['payment_status'] ?? '') !== 'unpaid';
-        if ($money) {
-            Sync::applyLocked($orderId, $session);
-            self::finish($orderId, ($session['status'] ?? '') === 'complete' ? '' : Store::text('PM_ORBONI_RETURN_PROCESSING'));
-        }
-
-        Sync::locked($orderId, static function (array $state) use ($orderId, $session): void {
-            if ($state['session_id'] === (string) ($session['id'] ?? '') && $state['paid_session'] === '') {
-                State::save($orderId, ['state' => $session['id'].':expired:unpaid', 'finished' => true]);
-                Store::note($orderId, Store::text('PM_ORBONI_NOTE_CANCELLED_BY_BUYER'));
-            }
-        });
+        self::giveUp($orderId, new Sync);
     }
 
     /**
-     * An order cancelled in the admin closes its open page, so money that
+     * An order cancelled in the admin closes its open pages, so money that
      * still comes is held for the merchant's review instead of paying it.
      */
     public static function closedByStore(int $orderId): void
     {
         $state = State::get($orderId);
-        if ($state === null || $state['session_id'] === '' || $state['paid_session'] !== '' || $state['finished']
+        if ($state === null || $state['sessions'] === [] || $state['paid_session'] !== '' || $state['finished']
             || ! Store::isClosed($state['order'])) {
             return;
         }
-        $session = self::close($orderId, $state);
-        if ($session !== null) {
-            Sync::applyLocked($orderId, $session);
+        $sync = new Sync;
+        $sync->closing = true;
+        try {
+            if ($sync->closeAll($orderId, true)) {
+                $sync->check($orderId);
+            }
+        } finally {
+            $sync->closing = false;
         }
-        State::save($orderId, ['finished' => true]);
+        $sync->put($orderId, ['finished' => true]);
     }
 
     /**
@@ -280,7 +286,8 @@ class Gateway
      * sends every event of a project to each of its endpoints, and a non-2xx
      * would be sent again for days); 401 for a bad signature; 400 for a body
      * that is no event; 503 while the store cannot decide yet (no signing
-     * secret saved, Orboni not answering, the order busy) — Orboni retries.
+     * secret saved, Orboni not answering, the order busy, JoomShopping not
+     * saving it all) — Orboni retries.
      */
     public static function webhook(): void
     {
@@ -324,29 +331,24 @@ class Gateway
             self::answer(200, 'ignored');
         }
 
-        try {
-            $session = (new Api(Store::secretKey()))->getSession($id);
-        } catch (ApiException $e) {
-            Store::log(\sprintf('Webhook %s, order %d: could not read session %s back: %s', $type, $orderId, $id, $e->getMessage()), true);
+        $result = (new Sync)->sync($orderId, $id, $type, (string) ($event['id'] ?? ''));
+        Store::log(\sprintf('Webhook %s, order %d: %s.', $type, $orderId, $result));
+        if ($result === Sync::UNAVAILABLE) {
             self::answer(503, 'retry_later');
         }
-
-        $taken = Sync::applyLocked($orderId, $session, $type, (string) ($event['id'] ?? ''));
-        if ($taken === null) {
-            self::answer(503, 'busy');
+        if ($result === Sync::BUSY || $result === Sync::FAILED) {
+            self::answer(503, $result);
         }
-        self::remember($orderId, $session);
-
-        Store::log(\sprintf('Webhook %s, order %d: %s.', $type, $orderId, $taken ? 'applied' : 'already taken'));
-        self::answer(200, $taken ? 'received' : 'duplicate');
+        self::answer(200, $result);
     }
 
     /**
-     * The cron address (the settings show it): reads back the payment pages
-     * still open, in case a webhook was lost, and cancels orders whose page
-     * ran out unpaid longer ago than the settings' hours. Its key is made
-     * from the secret key, so nobody without it can make the store call
-     * Orboni.
+     * The cron address (the settings show it): reads back the orders
+     * {@see State::due()} lists, every page of each, in case a webhook was
+     * lost, and cancels orders whose page ran out unpaid longer ago than the
+     * settings' hours, once none of their pages has money on it. Its key is
+     * made from the secret key, so nobody without it can make the store
+     * call Orboni.
      */
     public static function cron(): void
     {
@@ -358,55 +360,35 @@ class Gateway
             self::answer(403, 'bad_key');
         }
 
-        $api = new Api($secret);
+        $sync = new Sync;
         $read = 0;
-        foreach (State::open(self::CRON_BATCH) as $orderId) {
-            $state = State::get($orderId);
-            State::save($orderId, ['checked_at' => time()]);
-            if ($state === null || $state['session_id'] === '') {
-                continue;
-            }
-            $read++;
-
+        foreach (State::due(self::CRON_BATCH) as $orderId) {
             try {
-                $session = $api->getSession((string) $state['session_id']);
-            } catch (ApiException $e) {
-                Store::log(\sprintf('Order %d: the cron could not read session %s: %s', $orderId, $state['session_id'], $e->getMessage()), true);
-
-                continue;
+                State::save($orderId, ['checked_at' => time()]);
+                $result = $sync->check($orderId);
+                $read++;
+                if (Sync::unread($result)) {
+                    Store::log(\sprintf('Order %d: the cron could not read it all (%s); read again at a later run.', $orderId, $result), true);
+                }
+            } catch (\Throwable $e) {
+                Store::log(\sprintf('Order %d: the cron could not read it: %s', $orderId, $e->getMessage()), true);
             }
-
-            Sync::applyLocked($orderId, $session);
-            self::remember($orderId, $session);
         }
 
         $cancelled = 0;
-        foreach (State::due(self::CRON_BATCH) as $orderId) {
-            State::save($orderId, ['cancel_at' => 0]);
-            $state = State::get($orderId);
-            if ($state === null || $state['session_id'] === '') {
-                continue;
-            }
-
+        foreach (State::cancelDue(self::CRON_BATCH) as $orderId) {
             try {
-                $session = $api->getSession((string) $state['session_id']);
-            } catch (ApiException $e) {
-                // Asked again at the next run.
-                State::save($orderId, ['cancel_at' => time()]);
-                Store::log(\sprintf('Order %d: the cron could not read session %s: %s', $orderId, $state['session_id'], $e->getMessage()), true);
-
-                continue;
-            }
-
-            $done = Sync::locked($orderId, static function (array $state) use ($orderId, $session): bool {
-                if (Sync::cancelUnpaid($orderId, $state, $session, Store::text('PM_ORBONI_NOTE_CANCELLED_UNPAID', Store::unpaidHours()))) {
-                    return true;
+                $outcome = self::cancelOrder($orderId, $sync, Store::text('PM_ORBONI_NOTE_CANCELLED_UNPAID', Store::unpaidHours()));
+                if ($outcome === 'unread') {
+                    // Asked again at the next run.
+                    State::save($orderId, ['cancel_at' => time()]);
+                } elseif ($outcome !== 'cancelled') {
+                    State::save($orderId, ['cancel_at' => 0]);
                 }
-                Sync::apply($orderId, $state, $session);
-
-                return false;
-            });
-            $cancelled += $done ? 1 : 0;
+                $cancelled += $outcome === 'cancelled' ? 1 : 0;
+            } catch (\Throwable $e) {
+                Store::log(\sprintf('Order %d: the cron could not cancel it: %s', $orderId, $e->getMessage()), true);
+            }
         }
 
         self::answer(200, 'read '.$read.', cancelled '.$cancelled);
@@ -444,86 +426,88 @@ class Gateway
     }
 
     /**
-     * Closes the order's current page and cancels the order when nothing
-     * came to it: 'cancelled', 'paid' (it was paid meanwhile), 'money' (some
-     * came: the order waits) or 'kept' (nothing to do, or Orboni not reached).
-     *
-     * @param  array<string, mixed>  $state
+     * The buyer gave up the payment (the cancel link, the Back button, or
+     * back with its page run out): the order cancelled as
+     * {@see cancelOrder()} does, and the buyer sent where it stands.
      */
-    private static function closeAndCancel(int $orderId, array $state, string $comment): string
+    private static function giveUp(int $orderId, Sync $sync): never
     {
+        $outcome = self::cancelOrder($orderId, $sync, Store::text('PM_ORBONI_NOTE_CANCELLED_BY_BUYER'));
+        if ($outcome === 'paid' || $outcome === 'kept') {
+            self::finish($orderId, '');
+        }
+        if ($outcome === 'money') {
+            self::finish($orderId, self::money($sync) ?? Store::text('PM_ORBONI_RETURN_PROCESSING'));
+        }
+
+        JSFactory::getModel('checkout', 'Site')->setSendEndForm(0);
+        if ($outcome === 'unread') {
+            self::leave(Store::checkoutUrl('5'), Store::text('PM_ORBONI_RETURN_NOT_CANCELLED'), 'warning');
+        }
+        self::leave(Store::checkoutUrl('5'), Store::text('PM_ORBONI_RETURN_CANCELLED'), 'warning');
+    }
+
+    /**
+     * The order's pages read, those with nothing on them closed at Orboni
+     * and read again, then the order cancelled when none has money on it:
+     * 'cancelled', or what stopped it ('paid', 'money', 'closed', 'kept',
+     * 'unread'; {@see Sync::cancelUnpaid()}).
+     */
+    private static function cancelOrder(int $orderId, Sync $sync, string $comment): string
+    {
+        $state = State::get($orderId);
+        if ($state === null || $state['sessions'] === []) {
+            return 'kept';
+        }
         if ($state['paid_session'] !== '') {
             return 'paid';
         }
-        if ($state['session_id'] === '' || Store::isClosed($state['order'])) {
-            return 'kept';
-        }
-        $session = self::close($orderId, $state);
-        if ($session === null) {
-            return 'kept';
-        }
 
-        $outcome = Sync::locked($orderId, static function (array $state) use ($orderId, $session, $comment): string {
-            if (Sync::cancelUnpaid($orderId, $state, $session, $comment)) {
-                return 'cancelled';
+        $sync->closing = true;
+        try {
+            // Read first: a page with money on it is left open, and the order is not cancelled.
+            if (Sync::unread($sync->check($orderId))) {
+                return 'unread';
             }
-            Sync::apply($orderId, $state, $session);
+            $state = State::get($orderId) ?? $state;
+            if ($state['paid_session'] !== '') {
+                return 'paid';
+            }
+            if (self::money($sync) !== null) {
+                return 'money';
+            }
+            if (! $sync->closeAll($orderId) || Sync::unread($sync->check($orderId))) {
+                return 'unread';
+            }
 
-            return 'kept';
-        });
-        $state = State::get($orderId) ?? $state;
-        if ($state['paid_session'] !== '') {
-            return 'paid';
-        }
-        if (($session['payment_status'] ?? '') !== 'unpaid') {
-            return 'money';
-        }
-
-        return (string) $outcome;
-    }
-
-    /**
-     * The order's current page closed at Orboni, as it is afterwards (one
-     * already paid stays paid). Null when Orboni could not be asked.
-     *
-     * @param  array<string, mixed>  $state
-     * @return array<string, mixed>|null
-     */
-    private static function close(int $orderId, array $state): ?array
-    {
-        $secret = Store::secretKey();
-        if ($secret === '' || $state['session_id'] === '') {
-            return null;
-        }
-        $api = new Api($secret);
-
-        try {
-            return $api->expireSession((string) $state['session_id']);
-        } catch (ApiException $e) {
-            Store::log(\sprintf('Order %d: could not close session %s: %s', $orderId, $state['session_id'], $e->getMessage()), true);
-
-            return self::readCurrent($orderId, $state);
+            return $sync->cancelUnpaid($orderId, $comment);
+        } finally {
+            $sync->closing = false;
         }
     }
 
     /**
-     * @param  array<string, mixed>  $state
-     * @return array<string, mixed>|null
+     * What the buyer is told of money read on one of the order's pages that
+     * has not paid it: on its way, held, part paid, or paid and being
+     * checked by the store. Null when there is none.
      */
-    private static function readCurrent(int $orderId, array $state): ?array
+    private static function money(Sync $sync): ?string
     {
-        $secret = Store::secretKey();
-        if ($secret === '' || $state['session_id'] === '') {
-            return null;
+        foreach ($sync->read as $session) {
+            switch ((string) ($session['payment_status'] ?? '')) {
+                case 'processing':
+                    return Store::text('PM_ORBONI_RETURN_PROCESSING');
+
+                case 'held':
+                case 'paid':
+                    return Store::text('PM_ORBONI_RETURN_HELD');
+
+                case 'partially_paid':
+                    return Store::text('PM_ORBONI_RETURN_PARTLY');
+            }
         }
 
-        try {
-            return (new Api($secret))->getSession((string) $state['session_id']);
-        } catch (ApiException $e) {
-            Store::log(\sprintf('Order %d: could not read session %s: %s', $orderId, $state['session_id'], $e->getMessage()), true);
-
-            return null;
-        }
+        return null;
     }
 
     /**
@@ -555,21 +539,6 @@ class Gateway
         $checkout->setEndOrderId($orderId);
         $checkout->setMaxStep(10);
         self::leave(Store::checkoutUrl('finish'), $message, 'info');
-    }
-
-    /**
-     * The page's address and close time, kept for a later return.
-     *
-     * @param  array<string, mixed>  $session
-     */
-    private static function remember(int $orderId, array $session): void
-    {
-        if (isset($session['url'], $session['expires_at']) && \is_string($session['url'])) {
-            $state = State::get($orderId);
-            if ($state !== null && $state['session_id'] === (string) ($session['id'] ?? '')) {
-                State::save($orderId, ['url' => $session['url'], 'expires_at' => (int) $session['expires_at']]);
-            }
-        }
     }
 
     /**
