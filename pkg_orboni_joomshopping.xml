@@ -10,13 +10,13 @@
     <creationDate>2026-11</creationDate>
     <copyright>(C) 2026 Orboni</copyright>
     <license>GNU General Public License version 2 or later; see LICENSE</license>
-    <version>1.0.2</version>
+    <version>1.0.3</version>
     <description>PKG_ORBONI_JOOMSHOPPING_XML_DESCRIPTION</description>
     <scriptfile>script.php</scriptfile>
     <blockChildUninstall>true</blockChildUninstall>
     <files>
-        <file type="file" id="file_orboni_joomshopping">file_orboni_joomshopping</file>
-        <file type="plugin" id="orboni" group="jshopping">plg_jshopping_orboni</file>
+        <file type="file" id="file_orboni_joomshopping">file_orboni_joomshopping.zip</file>
+        <file type="plugin" id="orboni" group="jshopping">plg_jshopping_orboni.zip</file>
     </files>
     <languages folder="language">
         <language tag="en-GB">en-GB/pkg_orboni_joomshopping.sys.ini</language>
